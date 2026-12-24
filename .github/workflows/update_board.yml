@@ -1,0 +1,82 @@
+name: 每日自动抓取并更新报价看板
+
+on:
+  schedule:
+    # 每天北京时间 13:20（UTC 05:20）自动抓取
+    - cron: '20 5 * * *'
+  workflow_dispatch:
+    # 手机/电脑打开 GitHub Actions 可一键手动触发重抓
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-ipad-board
+  cancel-in-progress: false
+
+jobs:
+  scrape-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: 拉取仓库最新代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 缓存 Playwright 浏览器
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}
+
+      - name: 安装 Playwright 与 Chromium
+        run: |
+          pip install --quiet playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: 抓取最新全系列报价
+        id: scrape
+        run: |
+          BEFORE=$(ls -1 output/price_anchors_all_*.csv 2>/dev/null | wc -l | tr -d ' ')
+          python3 scraper_all.py --out ./output
+          AFTER=$(ls -1 output/price_anchors_all_*.csv 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$AFTER" -le "$BEFORE" ]; then
+            echo "::warning::本次抓取未生成新的 CSV（可能是海外 IP 被目标站限制），保留原有网页不覆盖。"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 仅保留最近 5 份 CSV 避免仓库膨胀
+        if: steps.scrape.outputs.updated == 'true'
+        run: |
+          ls -1t output/price_anchors_all_*.csv | tail -n +6 | xargs -r rm -f
+          ls -1t output/price_anchors_all_*.json 2>/dev/null | xargs -r rm -f
+
+      - name: 重新生成看板 index.html
+        if: steps.scrape.outputs.updated == 'true'
+        run: python3 build_dashboard.py
+
+      - name: 提交并推送更新到 GitHub Pages
+        if: steps.scrape.outputs.updated == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html output/
+          if git diff --cached --quiet; then
+            echo "没有新变化，跳过推送。"
+            exit 0
+          fi
+          TODAY=$(date +%Y-%m-%d)
+          git commit -m "cloud auto update ${TODAY}"
+          git pull --rebase origin main
+          git push origin main
